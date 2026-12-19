@@ -1,0 +1,11 @@
+services:
+  app:
+    environment:
+      SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE: ${MA_C2_POOL:-12}
+    build:
+      context: ${MA_C2_SOURCE:?C2 test source missing}
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 10.232.240.0/28

@@ -1,0 +1,28 @@
+--- a/src/main/java/cn/matharena/messaging/Delivery.java
++++ b/src/main/java/cn/matharena/messaging/Delivery.java
+@@ -31,11 +31,11 @@
+         return db.query("SELECT * FROM outbox_event WHERE event_id=? FOR UPDATE",EVENT,id).stream().findFirst().orElse(null);
+     }
+     // 首条仍按原优先级处理。仅预领一条尚未尝试过的新事件，每条独立租约。
+-    private List<Event> claimPair() {
++    private List<Event> claimPair(int limit) {
+         var due=db.query("""
+             SELECT * FROM outbox_event WHERE state IN ('PENDING','RETRY','SENDING','SENT')
+-            AND next_at<=UTC_TIMESTAMP(3) ORDER BY next_at LIMIT 2 FOR UPDATE SKIP LOCKED
+-            """,EVENT);
++            AND next_at<=UTC_TIMESTAMP(3) ORDER BY next_at LIMIT ? FOR UPDATE SKIP LOCKED
++            """,EVENT,limit);
+         if(due.isEmpty())return List.of();
+         Event first=due.get(0);
+         if(first.sends()>=16) {
+@@ -66,7 +66,9 @@
+     public void dispatch() {
+         long start=System.nanoTime();
+         for(int i=0;i<96 && System.nanoTime()-start<TimeUnit.SECONDS.toNanos(3);i++) {
+-            var batch=tx.execute(s->claimPair());
++            var permit=DispatchPolicy.beforeClaim(db.getDataSource(),i);
++            if(Thread.currentThread().isInterrupted() || System.nanoTime()-start>=TimeUnit.SECONDS.toNanos(3))return;
++            var batch=tx.execute(s->claimPair(permit.limit()));
+             if(batch.isEmpty())return;
+             int sentCount=0;
+             try {

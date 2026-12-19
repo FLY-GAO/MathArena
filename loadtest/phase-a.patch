@@ -1,0 +1,344 @@
+--- a/src/main/java/cn/matharena/assessment/PracticeService.java
++++ b/src/main/java/cn/matharena/assessment/PracticeService.java
+@@ -59,10 +59,8 @@
+         } else if(rec!=null)throw invalid("推荐标识无效");
+         db.update("INSERT INTO attempt(user_id,exam,deadline_at,recommendation_id) VALUES(?,?,UTC_TIMESTAMP(3)+INTERVAL 24 HOUR,?)",user,req.filter().exam(),rec);
+         long id=newId();
+-        var args=new ArrayList<Object>();
+-        for(int i=0;i<refs.size();i++)Collections.addAll(args,id,i+1,refs.get(i).versionId());
+-        db.update("INSERT INTO attempt_item(attempt_id,slot,version_id) VALUES "+
+-                String.join(",",Collections.nCopies(refs.size(),"(?,?,?)")),args.toArray());
++        int slot=1;
++        for (var ref:refs) db.update("INSERT INTO attempt_item VALUES(?,?,?)",id,slot++,ref.versionId());
+         return Map.of("state","RUNNING","attemptId",Long.toString(id));
+     }
+ 
+--- a/src/main/java/cn/matharena/duel/RoomRepository.java
++++ b/src/main/java/cn/matharena/duel/RoomRepository.java
+@@ -36,52 +36,17 @@
+         return ids.subList(0,rule.size());
+     }
+     void freeze(long room,Rule rule) {
+-        var versions=paper(rule,true);
+-        var args=new ArrayList<Object>();
+-        for(int i=0;i<versions.size();i++)Collections.addAll(args,room,i+1,versions.get(i));
+-        db.update("INSERT INTO duel_item(room_id,slot,version_id) VALUES "+
+-                String.join(",",Collections.nCopies(versions.size(),"(?,?,?)")),args.toArray());
+-    }
+-    private static Room room(long id,java.sql.ResultSet r) throws java.sql.SQLException {
+-        Timestamp start=r.getTimestamp("starts_at");
+-        return new Room(id,r.getString("mode"),r.getString("state"),
+-            new Rule(r.getString("exam"),2027,r.getString("point_id"),r.getInt("item_count")),
+-            r.getInt("duration_sec"),r.getLong("revision"),start==null?null:start.toInstant(),r.getTimestamp("due_at").toInstant());
++        int slot=0;
++        for(long version:paper(rule,true))
++            db.update("INSERT INTO duel_item VALUES(?,?,?)",room,++slot,version);
+     }
+     public Room find(long id,boolean lock) {
+-        return db.query("SELECT * FROM duel_room WHERE id=?"+(lock?" FOR UPDATE":""),(r,i)->room(id,r),id)
+-                .stream().findFirst().orElseThrow(Bank::missing);
+-    }
+-
+-    record MemberProgress(long user,String name,boolean ready,boolean finished,List<Integer> slots) {}
+-    record Progress(Room room,Instant time,List<MemberProgress> members) {}
+-
+-    // 一条非锁定一致性读得到修订号、成员和已答题号。单房至多 2 人 × 5 题，不读答案或正误。
+-    Progress progress(long id) {
+-        return db.query("""
+-            SELECT r.mode,r.state,r.exam,r.point_id,r.item_count,r.duration_sec,r.revision,r.starts_at,r.due_at,
+-                   UTC_TIMESTAMP(3) AS observed,m.user_id,a.nickname,m.ready,m.finished_at,s.slot
+-            FROM duel_room r JOIN duel_member m ON m.room_id=r.id JOIN account a ON a.id=m.user_id
+-            LEFT JOIN duel_answer s ON s.room_id=m.room_id AND s.user_id=m.user_id
+-            WHERE r.id=? ORDER BY m.user_id,s.slot
+-            """,rs->{
+-                if(!rs.next())throw Bank.missing();
+-                Room room=room(id,rs);
+-                var observed=rs.getTimestamp("observed").toInstant();
+-                var members=new ArrayList<MemberProgress>(2);
+-                MemberProgress member=null;
+-                do {
+-                    long user=rs.getLong("user_id");
+-                    if(member==null || member.user()!=user) {
+-                        member=new MemberProgress(user,rs.getString("nickname"),rs.getBoolean("ready"),
+-                                rs.getTimestamp("finished_at")!=null,new ArrayList<>());
+-                        members.add(member);
+-                    }
+-                    int slot=rs.getInt("slot");
+-                    if(!rs.wasNull())member.slots().add(slot);
+-                } while(rs.next());
+-                return new Progress(room,observed,members);
+-            },id);
++        return db.query("SELECT * FROM duel_room WHERE id=?"+(lock?" FOR UPDATE":""),(r,i)->{
++            Timestamp start=r.getTimestamp("starts_at");
++            return new Room(id,r.getString("mode"),r.getString("state"),
++                new Rule(r.getString("exam"),2027,r.getString("point_id"),r.getInt("item_count")),
++                r.getInt("duration_sec"),r.getLong("revision"),start==null?null:start.toInstant(),r.getTimestamp("due_at").toInstant());
++        },id).stream().findFirst().orElseThrow(Bank::missing);
+     }
+     List<Player> members(long room) {
+         return db.query("""
+--- a/src/main/java/cn/matharena/duel/RoomService.java
++++ b/src/main/java/cn/matharena/duel/RoomService.java
+@@ -16,13 +16,14 @@
+ public class RoomService {
+     private final RoomRepository rooms;
+     private final JdbcTemplate db;
++    private final BankRepository bank;
+     private final TransactionTemplate tx;
+     private final ApplicationEventPublisher events;
+     private final int seconds;
+ 
+-    public RoomService(RoomRepository rooms,JdbcTemplate db,TransactionTemplate tx,
++    public RoomService(RoomRepository rooms,JdbcTemplate db,BankRepository bank,TransactionTemplate tx,
+                        ApplicationEventPublisher events,@Value("${MA_DUEL_SECONDS:600}") int seconds) {
+-        this.rooms=rooms; this.db=db; this.tx=tx; this.events=events;
++        this.rooms=rooms; this.db=db; this.bank=bank; this.tx=tx; this.events=events;
+         if (seconds<1 || seconds>7200) throw new IllegalArgumentException("MA_DUEL_SECONDS");
+         this.seconds=seconds;
+     }
+@@ -93,76 +94,51 @@
+     }
+     private void bump(long id) { db.update("UPDATE duel_room SET revision=revision+1 WHERE id=?",id); }
+ 
+-    private record AnswerInput(Instant at,boolean finished,int answered,boolean taken,String kind,String expected) {}
+-
+     // Commands 先锁账号并重放已提交回执。只有拿到房间锁后的数据库时钟可以决定新答案的有效性。
+     public Object answer(long user,long id,int slot,String value) {
+         Room room=rooms.find(id,true);
+-        // 时钟和资格、指定题号、判分字段一次读出。以本人席位为主表，保留越权与无效题号的错误顺序。
+-        var input=db.query("""
+-            SELECT UTC_TIMESTAMP(3),m.finished_at,
+-              (SELECT COUNT(*) FROM duel_answer a WHERE a.room_id=m.room_id AND a.user_id=m.user_id),
+-              EXISTS(SELECT 1 FROM duel_answer a WHERE a.room_id=m.room_id AND a.user_id=m.user_id AND a.slot=?),
+-              v.kind,s.expected
+-            FROM duel_member m
+-            LEFT JOIN duel_item i ON i.room_id=m.room_id AND i.slot=?
+-            LEFT JOIN question_version v ON v.id=i.version_id
+-            LEFT JOIN solution s ON s.version_id=i.version_id
+-            WHERE m.room_id=? AND m.user_id=?
+-            """,(r,i)->new AnswerInput(r.getTimestamp(1).toInstant(),r.getTimestamp(2)!=null,
+-                r.getInt(3),r.getBoolean(4),r.getString(5),r.getString(6)),slot,slot,id,user)
+-                .stream().findFirst().orElseThrow(Bank::missing);
+-        Instant at=input.at();
++        Instant at=rooms.now();
++        Player me=rooms.require(id,user);
+         if (!"RUNNING".equals(room.state()) || !accepts(room.start(),room.due(),at)) throw closed();
+-        if (input.finished() || input.taken()) throw new Failure(409,"SLOT_LOCKED","已提交，不能重复作答");
++        if (me.finish()!=null || db.queryForObject("SELECT COUNT(*) FROM duel_answer WHERE room_id=? AND user_id=? AND slot=?",
++                Integer.class,id,user,slot)>0) throw new Failure(409,"SLOT_LOCKED","已提交，不能重复作答");
+         if (value==null || value.length()>80) throw Bank.invalid("答案长度无效");
+-        if (input.kind()==null || input.expected()==null) throw Bank.missing();
+-        String verdict=Grading.grade(input.kind(),input.expected(),value);
++        var item=db.query("""
++            SELECT v.id,v.kind FROM duel_item i JOIN question_version v ON v.id=i.version_id
++            WHERE i.room_id=? AND i.slot=?
++            """,(rs,i)->new String[]{rs.getString(1),rs.getString(2)},id,slot).stream().findFirst().orElseThrow(Bank::missing);
++        String verdict=Grading.grade(item[1],bank.solution(item[0]).expected(),value);
+         db.update("INSERT INTO duel_answer(room_id,user_id,slot,input_value,correct,accepted_at) VALUES(?,?,?,?,?,?)",
+                 id,user,slot,value,"CORRECT".equals(verdict),Timestamp.from(at));
+         long submission=rooms.newId();
+-        // 未答满且本人尚未交卷时不可能关场，无需重新聚合双方成绩。
+-        if (input.answered()+1==room.rule().size()) {
+-            finishMember(id,user,at);
+-            advance(room,at);
+-        } else progress(id);
++        if (me.answered()+1==room.rule().size()) finishMember(id,user,at);
++        advance(room,at);
+         return Map.of("submissionId",Long.toString(submission),"slot",slot,"acceptedAt",at,"revision",room.revision()+1);
+     }
+     private void finishMember(long id,long user,Instant at) {
+         db.update("UPDATE duel_member SET finished_at=? WHERE room_id=? AND user_id=?",Timestamp.from(at),id,user);
+     }
+-    private void progress(long id) {
+-        bump(id);
+-        signal(id,"PROGRESS");
+-    }
+-    private Instant finishedAt(long id,long user) {
+-        return db.query("SELECT finished_at FROM duel_member WHERE room_id=? AND user_id=?",
+-            (rs,i)->Optional.ofNullable(rs.getTimestamp(1)).map(Timestamp::toInstant),id,user)
+-            .stream().findFirst().orElseThrow(Bank::missing).orElse(null);
+-    }
+     public Object finish(long user,long id) {
+         Room room=rooms.find(id,true);
+         Instant at=rooms.now();
+-        Instant finished=finishedAt(id,user);
+-        if (finished==null) {
++        Player me=rooms.require(id,user);
++        if (me.finish()==null) {
+             if (!"RUNNING".equals(room.state())) throw closed();
+-            if (!at.isBefore(room.due())) {
+-                timeout(room);
+-                finished=room.due();
+-            }
++            if (!at.isBefore(room.due())) timeout(room);
+             else {
+                 finishMember(id,user,at);
+                 advance(room,at);
+-                finished=at;
+             }
+             room=rooms.find(id,false);
++            me=rooms.require(id,user);
+         }
+-        return Map.of("state",room.state(),"revision",room.revision(),"finishedAt",finished);
++        return Map.of("state",room.state(),"revision",room.revision(),"finishedAt",me.finish());
+     }
+     private void advance(Room r,Instant at) {
+         var players=rooms.members(r.id());
+         if (players.stream().anyMatch(p->p.finish()==null)) {
+-            progress(r.id());
++            bump(r.id());
++            signal(r.id(),"PROGRESS");
+             return;
+         }
+         boolean rated="RANKED".equals(r.mode()) && players.stream().anyMatch(p->p.answered()>0);
+--- a/src/main/java/cn/matharena/duel/RoomViews.java
++++ b/src/main/java/cn/matharena/duel/RoomViews.java
+@@ -5,51 +5,59 @@
+ import cn.matharena.shared.Api.Failure;
+ import org.springframework.jdbc.core.JdbcTemplate;
+ import org.springframework.stereotype.Service;
++import org.springframework.transaction.support.TransactionTemplate;
+ import static cn.matharena.duel.Duel.*;
+ 
+ @Service
+ public class RoomViews {
+     private final RoomRepository rooms;
+     private final JdbcTemplate db;
++    private final TransactionTemplate tx;
+     private final PaperCache cache;
+     private final BankRepository bank;
+-    public RoomViews(RoomRepository rooms,JdbcTemplate db,PaperCache cache,BankRepository bank) {
+-        this.rooms=rooms; this.db=db; this.cache=cache; this.bank=bank;
++    public RoomViews(RoomRepository rooms,JdbcTemplate db,TransactionTemplate tx,PaperCache cache,BankRepository bank) {
++        this.rooms=rooms; this.db=db; this.tx=tx; this.cache=cache; this.bank=bank;
+     }
+-    // 推送和 HTTP 快照共用同一份字段白名单。
++    public List<Long> users(long id) {
++        return db.queryForList("SELECT user_id FROM duel_member WHERE room_id=?",Long.class,id);
++    }
++    // 推送和 HTTP 快照共用同一份字段白名单。锁内只读数据库，题面缓存在事务外补齐。
+     public Map<String,Object> progress(long user,long id) {
+         var data=progressForUsers(id,Set.of(user)).get(user);
+         if(data==null)throw Bank.missing();
+         return data;
+     }
+ 
+-    // 只遍历本房成员，不遍历在线连接。每个成员分别生成自己的题号和对手摘要。
++    // 同一次广播只加一次房间锁。只共享公共字段，每个成员分别生成自己的题号和对手摘要。
+     public Map<Long,Map<String,Object>> progressForUsers(long id,Set<Long> recipients) {
+         if(recipients.isEmpty())return Map.of();
+-        var snapshot=rooms.progress(id);
+-        var room=snapshot.room();
+-        var players=snapshot.members();
+-        var view=new LinkedHashMap<String,Object>();
+-        view.put("attemptId",Long.toString(id));
+-        view.put("mode",room.mode());
+-        view.put("state",room.state());
+-        view.put("revision",room.revision());
+-        view.put("itemCount",room.rule().size());
+-        view.put("serverTime",snapshot.time());
+-        view.put("exam",room.rule().exam());
+-        if (room.start()!=null) view.put("startsAt",room.start());
+-        view.put("deadlineAt",room.due());
+-        Map<Long,Map<String,Object>> result=new LinkedHashMap<>();
+-        for(var me:players) {
+-            if(!recipients.contains(me.user()))continue;
+-            var personal=new LinkedHashMap<>(view);
+-            personal.put("me",Map.of("ready",me.ready(),"acceptedSlots",me.slots(),"finished",me.finished()));
+-            for(var other:players) if(other.user()!=me.user())
+-                personal.put("opponent",Map.of("nickname",other.name(),"answered",other.slots().size(),
+-                        "ready",other.ready(),"finished",other.finished()));
+-            result.put(me.user(),personal);
+-        }
+-        return result;
++        return tx.execute(status->{
++            Room room=rooms.find(id,true);
++            var players=rooms.members(id);
++            var view=new LinkedHashMap<String,Object>();
++            view.put("attemptId",Long.toString(id));
++            view.put("mode",room.mode());
++            view.put("state",room.state());
++            view.put("revision",room.revision());
++            view.put("itemCount",room.rule().size());
++            view.put("serverTime",rooms.now());
++            view.put("exam",room.rule().exam());
++            if (room.start()!=null) view.put("startsAt",room.start());
++            view.put("deadlineAt",room.due());
++            Map<Long,Map<String,Object>> result=new LinkedHashMap<>();
++            for(var me:players) {
++                if(!recipients.contains(me.user()))continue;
++                var slots=db.queryForList("SELECT slot FROM duel_answer WHERE room_id=? AND user_id=? ORDER BY slot",
++                        Integer.class,id,me.user());
++                var personal=new LinkedHashMap<>(view);
++                personal.put("me",Map.of("ready",me.ready(),"acceptedSlots",slots,"finished",me.finish()!=null));
++                for(var other:players) if(other.user()!=me.user())
++                    personal.put("opponent",Map.of("nickname",other.name(),"answered",other.answered(),
++                            "ready",other.ready(),"finished",other.finish()!=null));
++                result.put(me.user(),personal);
++            }
++            return result;
++        });
+     }
+     public Object snapshot(long user,long id) {
+         var data=progress(user,id);
+--- a/src/main/java/cn/matharena/realtime/SocketHub.java
++++ b/src/main/java/cn/matharena/realtime/SocketHub.java
+@@ -55,11 +55,13 @@
+             catch (RuntimeException e) { log.warn("Push failed: {}",e.getClass().getSimpleName()); }
+         }); } catch(RejectedExecutionException e) { log.warn("Push queue full, client will resync"); }
+     }
+-    // 提交后读取同一修订的两份个人快照，禁止把另一个人的题号列表转发出去。
++    // 提交后才提示客户端刷新。每人独立取快照，禁止把另一个人的题号列表转发出去。
+     @TransactionalEventListener
+     public void changed(Changed event) {
+         submit(()->{
+-            views.progressForUsers(event.room(),links.keySet()).forEach((user,data)->{
++            var recipients=new HashSet<>(views.users(event.room()));
++            recipients.removeIf(user->!links.containsKey(user));
++            views.progressForUsers(event.room(),recipients).forEach((user,data)->{
+                 Link link=links.get(user);
+                 if (link!=null) {
+                     String state=data.get("state").toString();
+--- a/src/test/java/cn/matharena/duel/ProgressIsolationTest.java
++++ b/src/test/java/cn/matharena/duel/ProgressIsolationTest.java
+@@ -5,24 +5,32 @@
+ import java.util.*;
+ import org.junit.jupiter.api.Test;
+ import org.springframework.jdbc.core.JdbcTemplate;
+-import static cn.matharena.duel.RoomRepository.*;
++import org.springframework.transaction.support.TransactionCallback;
++import org.springframework.transaction.support.TransactionTemplate;
+ import static cn.matharena.duel.Duel.*;
+ import static org.junit.jupiter.api.Assertions.*;
+ import static org.mockito.Mockito.*;
+ 
+ class ProgressIsolationTest {
+-    @Test void oneSnapshotSeparateViewsAndNoSpectator() {
++    @Test void oneLockSeparateViewsAndNoSpectator() {
+         var db=mock(JdbcTemplate.class);
+         var rooms=mock(RoomRepository.class);
+-        var views=new RoomViews(rooms,db,null,null);
++        var tx=mock(TransactionTemplate.class);
++        when(tx.execute(any())).thenAnswer(invocation ->
++                ((TransactionCallback<?>)invocation.getArgument(0)).doInTransaction(null));
++        var views=new RoomViews(rooms,db,tx,null,null);
+         var now=Instant.EPOCH;
+-        var room=new Room(10,"RANKED","RUNNING",new Rule("MATH_1",2027,null,5),600,7,now,now.plusSeconds(600));
+-        when(rooms.progress(10)).thenReturn(new Progress(room,now,List.of(
+-                new MemberProgress(1,"甲",true,false,List.of(2,3)),new MemberProgress(2,"乙",true,false,List.of(1)))));
++        when(rooms.now()).thenReturn(now);
++        when(rooms.find(10,true)).thenReturn(new Room(10,"RANKED","RUNNING",
++                new Rule("MATH_1",2027,null,5),600,7,now,now.plusSeconds(600)));
++        when(rooms.members(10)).thenReturn(List.of(
++                new Player(1,"甲",true,null,2,2,now),new Player(2,"乙",true,null,1,0,now)));
++        String sql="SELECT slot FROM duel_answer WHERE room_id=? AND user_id=? ORDER BY slot";
++        when(db.queryForList(sql,Integer.class,10L,1L)).thenReturn(List.of(2,3));
++        when(db.queryForList(sql,Integer.class,10L,2L)).thenReturn(List.of(1));
+ 
+         var result=views.progressForUsers(10,Set.of(1L,2L,3L));
+-        verify(rooms,times(1)).progress(10);
+-        verifyNoMoreInteractions(rooms,db);
++        verify(rooms,times(1)).find(10,true);
+         assertEquals(Set.of(1L,2L),result.keySet());
+         assertEquals(List.of(2,3),((Map<?,?>)result.get(1L).get("me")).get("acceptedSlots"));
+         assertEquals(List.of(1),((Map<?,?>)result.get(2L).get("me")).get("acceptedSlots"));

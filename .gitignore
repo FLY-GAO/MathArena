@@ -1,0 +1,35 @@
+**/target/
+**/node_modules/
+**/dist/
+.env
+.env.*
+!.env.example
+*.log
+*.key
+*.pem
+.idea/
+.vscode/
+*.iml
+test-results/
+.perf-source-*/
+
+# Local notes, generated test evidence and benchmark data
+/docs/
+/AGENTS.md
+/loadtest/results/
+/loadtest/README.md
+__pycache__/
+*.py[cod]
+.DS_Store
+Thumbs.db
+
+# Machine-specific configuration and private credentials
+*.env
+!/deploy/test.env
+!/deploy/perf.env
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.dump
+*.bak

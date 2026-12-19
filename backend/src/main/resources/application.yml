@@ -1,0 +1,36 @@
+spring:
+  task.scheduling.pool.size: 6
+  datasource.hikari.transaction-isolation: TRANSACTION_READ_COMMITTED
+  application.name: matharena
+  config.import: configtree:/run/ma/
+  jackson:
+    deserialization.fail-on-unknown-properties: true
+    default-property-inclusion: non_null
+  datasource:
+    url: jdbc:mysql://mysql:3306/${MA_DATABASE:matharena}?characterEncoding=UTF-8&connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true&allowPublicKeyRetrieval=true
+    username: matharena
+    hikari:
+      maximum-pool-size: 12
+      connection-timeout: 3000
+  data.redis:
+    host: redis
+    timeout: 2s
+    connect-timeout: 2s
+  rabbitmq:
+    listener.simple.prefetch: 8
+    listener.simple.default-requeue-rejected: false
+    host: rabbit
+    username: matharena
+    virtual-host: ${MA_VHOST:/matharena}
+    connection-timeout: 3s
+    publisher-confirm-type: correlated
+    publisher-returns: true
+    template.mandatory: true
+  autoconfigure.exclude: org.springframework.boot.autoconfigure.security.servlet.UserDetailsServiceAutoConfiguration
+mybatis-plus:
+  global-config.banner: false
+  configuration.map-underscore-to-camel-case: true
+ma:
+  port: ${MA_PORT:18088}
+  cookie-secure: ${MA_COOKIE_SECURE:false}
+  access-seconds: ${MA_ACCESS_SECONDS:900}

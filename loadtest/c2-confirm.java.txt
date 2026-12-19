@@ -1,0 +1,13 @@
+private int confirmed(Event e) {
+        // 消费者若已持有事件锁，直接跳过发布成功回写。消费回滚时原 SENDING 租约仍可补偿。
+        // LIMIT 保证子查询物化，写回时再次检查租约，防止覆盖已完成或已被重新领取的事件。
+        return db.update("""
+            UPDATE outbox_event o JOIN (
+                SELECT event_id FROM outbox_event
+                WHERE event_id=? AND lease=? AND state='SENDING'
+                LIMIT 1 FOR UPDATE SKIP LOCKED
+            ) available ON o.event_id=available.event_id
+            SET o.state='SENT',o.cause_code=NULL,o.next_at=TIMESTAMPADD(SECOND,30,UTC_TIMESTAMP(3))
+            WHERE o.lease=? AND o.state='SENDING'
+            """,e.id(),e.lease(),e.lease());
+    }

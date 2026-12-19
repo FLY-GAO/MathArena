@@ -1,0 +1,63 @@
+--- a/src/main/java/cn/matharena/duel/RoomService.java
++++ b/src/main/java/cn/matharena/duel/RoomService.java
+@@ -135,29 +135,41 @@
+         bump(id);
+         signal(id,"PROGRESS");
+     }
+-    private Instant finishedAt(long id,long user) {
+-        return db.query("SELECT finished_at FROM duel_member WHERE room_id=? AND user_id=?",
+-            (rs,i)->Optional.ofNullable(rs.getTimestamp(1)).map(Timestamp::toInstant),id,user)
+-            .stream().findFirst().orElseThrow(Bank::missing).orElse(null);
+-    }
++    private record FinishInput(Instant at,Instant finished,boolean waiting) {}
++
+     public Object finish(long user,long id) {
+         Room room=rooms.find(id,true);
+-        Instant at=rooms.now();
+-        Instant finished=finishedAt(id,user);
+-        if (finished==null) {
+-            if (!"RUNNING".equals(room.state())) throw closed();
+-            if (!at.isBefore(room.due())) {
+-                timeout(room);
+-                finished=room.due();
++        // 锁房之后才读数据库时钟。以本人席位为主表，非成员看不到时间和状态。
++        var input=db.query("""
++            SELECT UTC_TIMESTAMP(3),m.finished_at,EXISTS(
++                SELECT 1 FROM duel_member other
++                WHERE other.room_id=m.room_id AND other.user_id<>m.user_id AND other.finished_at IS NULL)
++            FROM duel_member m WHERE m.room_id=? AND m.user_id=?
++            """,(r,i)->new FinishInput(r.getTimestamp(1).toInstant(),
++                r.getTimestamp(2)==null?null:r.getTimestamp(2).toInstant(),r.getBoolean(3)),id,user)
++                .stream().findFirst().orElseThrow(Bank::missing);
++        if (input.finished()!=null)
++            return Map.of("state",room.state(),"revision",room.revision(),"finishedAt",input.finished());
++        if (!"RUNNING".equals(room.state())) throw closed();
++        Instant at=input.at();
++        String state;
++        if (!at.isBefore(room.due())) {
++            timeout(room);
++            at=room.due();
++            state="FINISHED";
++        } else {
++            finishMember(id,user,at);
++            // 持有房间锁时对手无法交卷。首位只推进修订，末位沿用统一的计分和关场逻辑。
++            if (input.waiting()) {
++                progress(id);
++                state="RUNNING";
++            } else {
++                advance(room,at);
++                state="FINISHED";
+             }
+-            else {
+-                finishMember(id,user,at);
+-                advance(room,at);
+-                finished=at;
+-            }
+-            room=rooms.find(id,false);
+         }
+-        return Map.of("state",room.state(),"revision",room.revision(),"finishedAt",finished);
++        // 上面三条路径都恰好推进一次修订，与答满自动交卷的回执一致。
++        return Map.of("state",state,"revision",room.revision()+1,"finishedAt",at);
+     }
+     private void advance(Room r,Instant at) {
+         var players=rooms.members(r.id());

@@ -1,0 +1,107 @@
+body:has(.site) { background:var(--paper) }
+.site nav,.tabs,.inline,.spread,.titlebar,.point,.list article,.pager,.study a,.muted,.feedback h3 {
+  display:flex; align-items:center; gap:12px
+}
+.site nav { gap:clamp(22px,3vw,46px); height:100% }
+.site nav a { color:var(--muted); display:grid; align-items:center; height:100%; border-bottom:3px solid transparent }
+.site nav a:hover,.site nav a.router-link-active { color:var(--blue); border-color:currentColor; text-decoration:none }
+.site nav a.router-link-active { font-weight:700 }
+.titlebar,.spread,.point,.list article { justify-content:space-between }
+.study { padding:32px 0 72px }
+.study h1 { font-size:31px }
+.study h2 { font-size:21px }
+.study svg { width:18px; height:18px; flex:none }
+.study a,.muted { gap:6px }
+.study a,.study button { white-space:nowrap }
+.study .options { background:white }
+.study .options button { padding:0 22px }
+.study .primary { width:auto; padding:0 23px; height:42px }
+.study .primary:hover { color:white; text-decoration:none }
+.study button:not(.primary) { min-height:36px }
+.study [role=alert] { color:#a32632; margin-top:16px }
+.study [role=alert] button,.link { color:var(--blue); font-weight:600 }
+.muted,.empty { color:var(--muted); font-size:15px }
+.empty { text-align:center; padding:45px 0 }
+.study .card,.reader,.resume { margin:21px 0 0 }
+.filterrow { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:18px; align-items:end }
+.filterrow label,.editor label,.reader fieldset>label:not(.choice) { font-size:14px; color:var(--muted); display:grid; gap:7px; min-width:0 }
+.study :is(select,input:not([type=checkbox],[type=radio]),textarea) {
+  font:inherit; font-size:16px; background:white; border:1px solid var(--border); color:#142345;
+  border-radius:8px; padding:8px 10px; width:100%; min-width:0; min-height:42px; resize:vertical
+}
+.study :is(input,select,textarea):focus { outline:2px solid #81aaff; outline-offset:1px }
+.study input[type=number] { width:76px }
+.filters .spread,.actions { border-top:1px solid #e5eaf2; margin-top:22px; padding-top:18px }
+.filters .inline label { font-size:15px; color:var(--muted) }
+.study .list { padding-block:4px }
+.list article,.point { padding:21px 0 }
+.list article+article,.point,details { border-top:1px solid #e5eaf2 }
+.list article>div:first-child { min-width:0 }
+.list article p { margin-top:6px }
+.formula { display:inline-block; max-width:100%; vertical-align:middle; overflow-x:auto; padding:3px 0; line-height:1.95; overflow-wrap:anywhere; white-space:pre-line }
+.formula .katex { white-space:nowrap; overflow-wrap:normal }
+.meta { color:var(--muted); font-size:14px; margin-bottom:7px }
+.meta b { display:inline-block; margin-right:12px; background:#ebf2ff; color:#104fc9; padding:3px 9px; border-radius:5px }
+.star { width:40px; color:#78859a }
+.star svg { width:21px; height:21px }
+.star.marked { color:#da8700 }
+.pager { justify-content:center; padding:18px; gap:30px }
+.reader { display:grid; grid-template-columns:minmax(0,1fr) 266px; gap:22px; align-items:start }
+.reader .card { margin:0 }
+.reader article { padding:34px }
+.reader .stem { margin:14px 0 24px; font-size:20px; font-weight:500 }
+.reader fieldset { margin:0; border:none; padding:0; min-width:0 }
+.reader form>.primary { margin-top:22px }
+.choice { display:flex; align-items:center; gap:14px; border-radius:9px; border:1px solid #d6deeb; padding:8px 15px; min-height:58px; margin-top:10px }
+.choice input { flex:none; width:17px; height:17px; accent-color:var(--blue) }
+fieldset:enabled .choice { cursor:pointer }
+fieldset:enabled .choice:hover,.choice.selected { border-color:var(--blue); background:#f2f7ff }
+.choice.right { border-color:#15996b; background:#edfbf7 }
+.sheet p { color:var(--muted); margin:16px 0 }
+.sheet>div { display:grid; grid-template-columns:repeat(5,1fr); gap:7px; margin-bottom:19px }
+.sheet>div button { background:var(--paper); border-radius:6px; font-size:15px }
+.sheet .here { outline:2px solid var(--blue) }
+.sheet>div .CORRECT,.CORRECT { color:#087556; background:#e8fbf3 }
+.sheet>div .WRONG,.WRONG { color:#b52a38; background:#fff0ef }
+.sheet>div .SELF_REVIEW,.SELF_REVIEW,.note { color:#1a52a8; background:#eff5ff }
+.feedback { overflow-wrap:anywhere }
+.feedback h3:first-child,.note { border-radius:8px; padding:12px 15px }
+.feedback p,details p { margin:10px 0; white-space:pre-wrap }
+.study ol { padding-left:23px }
+.study li { margin-bottom:10px }
+.tabs { gap:28px; margin-top:24px }
+.tabs [aria-pressed=true] { border-bottom:3px solid var(--blue); color:var(--blue); font-weight:bold }
+.admin fieldset { width:100% }
+.admin .inline { flex-wrap:wrap; gap:18px; margin:12px 0 }
+.admin .inline select { width:auto }
+.admin .inline label { display:flex; align-items:center }
+.editor { display:grid; gap:17px; grid-template-columns:minmax(0,1fr) }
+.editor .filterrow { grid-template-columns:repeat(4,minmax(0,1fr)) }
+details { padding:14px 0; overflow-wrap:anywhere }
+summary { cursor:pointer }
+summary .meta { margin-right:15px }
+.admin form.filterrow { margin-bottom:18px }
+@media(max-width:900px) {
+  .filterrow { grid-template-columns:repeat(3,minmax(0,1fr)) }
+  .reader { grid-template-columns:minmax(0,1fr) 240px }
+}
+@media(max-width:760px) {
+  .site .wrap { flex-direction:column; align-items:stretch; height:auto; padding-top:15px }
+  .site nav { height:auto; display:grid; grid-template-columns:repeat(3,1fr); gap:3px; font-size:14px; margin-top:8px; text-align:center; grid-auto-rows:40px }
+  .site nav a { white-space:nowrap }
+  .study { padding-top:22px }
+  .study h1 { font-size:25px }
+  .study .options { width:100% }
+  .study .options button { padding:0 8px }
+  .titlebar,.spread,.list article,.point,.inline { flex-wrap:wrap }
+  .study .filterrow { grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px }
+  .study .primary { padding:0 12px; font-size:15px }
+  .study input[type=number] { width:62px }
+  .list article>.inline { margin-left:auto }
+  .reader { grid-template-columns:minmax(0,1fr); gap:16px }
+  .reader article { padding:18px }
+  .reader .stem { font-size:18px }
+  .choice { gap:8px; padding:8px }
+  .tabs { gap:6px; justify-content:space-between; font-size:14px }
+  .study .pager { gap:15px; padding-inline:0 }
+}

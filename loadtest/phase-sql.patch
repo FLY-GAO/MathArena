@@ -1,0 +1,200 @@
+--- a/src/main/java/cn/matharena/assessment/PracticeController.java
++++ b/src/main/java/cn/matharena/assessment/PracticeController.java
+@@ -4,9 +4,6 @@
+ import cn.matharena.shared.*;
+ import cn.matharena.duel.*;
+ import org.springframework.security.core.annotation.AuthenticationPrincipal;
+-import org.springframework.dao.DataAccessException;
+-import java.sql.SQLException;
+-import java.util.function.Supplier;
+ import org.springframework.web.bind.annotation.*;
+ 
+ @RestController
+@@ -33,23 +30,10 @@
+     @PostMapping("/practices")
+     Api<?> create(@AuthenticationPrincipal Principal p,@RequestHeader("Idempotency-Key") String key,
+                   @RequestBody PracticeService.Practice req) {
+-        return createWithRetry(()->commands.run(p.userId(),key,"create",req,()->{
++        return commands.run(p.userId(),key,"create",req,()->{
+             rooms.checkFree(p.userId());
+             return service.create(p.userId(),req);
+-        }));
+-    }
+-
+-    // 只在整个 Commands 事务退出且数据库明确报告回滚时，使用原幂等键重跑一次。
+-    // 唯一键冲突、业务拒绝和提交结果未知的连接错误不在这里重试。
+-    static Api<?> createWithRetry(Supplier<Api<?>> create) {
+-        try { return create.get(); }
+-        catch(DataAccessException error) {
+-            if(!(error.getMostSpecificCause() instanceof SQLException sql)
+-                    || !"40001".equals(sql.getSQLState())) throw error;
+-            org.slf4j.LoggerFactory.getLogger(PracticeController.class)
+-                    .warn("Practice creation rolled back, retry once, vendorCode={}",sql.getErrorCode());
+-            return create.get();
+-        }
++        });
+     }
+ 
+     @GetMapping("/attempts/{id}")
+--- a/src/main/java/cn/matharena/identity/Tokens.java
++++ b/src/main/java/cn/matharena/identity/Tokens.java
+@@ -17,22 +17,12 @@
+     final long accessSeconds;
+     private final SecretKey key;
+     private final Clock clock;
+-    private final JwtParser accessParser;
+-    private final JwtParser refreshParser;
+ 
+     Tokens(@Value("${ma.signing-key}") String secret, @Value("${ma.access-seconds}") long seconds, Clock clock) {
+         key = Keys.hmacShaKeyFor(secret.getBytes(StandardCharsets.UTF_8));
+         if (seconds <= 0 || seconds >= REFRESH_SECONDS) throw new IllegalArgumentException("Invalid access lifetime");
+         this.accessSeconds = seconds;
+         this.clock = clock;
+-        accessParser = parser("access");
+-        refreshParser = parser("refresh");
+-    }
+-
+-    // 复用构建完成的解析器，时钟仍逐次读取。验签与在线会话复核不缓存。
+-    private JwtParser parser(String type) {
+-        return Jwts.parser().clock(() -> Date.from(clock.instant())).verifyWith(key)
+-                .requireIssuer("matharena").requireAudience("ma-web").require("type", type).build();
+     }
+ 
+     String sign(long user, String sid, String type, Instant until) {
+@@ -47,12 +37,9 @@
+ 
+     Session read(String value, String type) {
+         try {
+-            JwtParser parser = switch (type) {
+-                case "access" -> accessParser;
+-                case "refresh" -> refreshParser;
+-                default -> throw revoked();
+-            };
+-            Claims claims = parser.parseSignedClaims(value).getPayload();
++            Claims claims = Jwts.parser().clock(() -> Date.from(clock.instant())).verifyWith(key)
++                    .requireIssuer("matharena").requireAudience("ma-web").require("type", type)
++                    .build().parseSignedClaims(value).getPayload();
+             if (claims.getExpiration() == null || claims.getId() == null) throw revoked();
+             return new Session(Long.parseLong(claims.getSubject()), claims.get("sid", String.class));
+         } catch (ExpiredJwtException ex) {
+--- a/src/main/java/cn/matharena/matching/Matching.java
++++ b/src/main/java/cn/matharena/matching/Matching.java
+@@ -5,7 +5,6 @@
+ import cn.matharena.shared.Api.Failure;
+ import java.time.*;
+ import java.util.*;
+-import java.util.concurrent.*;
+ import org.springframework.context.ApplicationEventPublisher;
+ import org.springframework.jdbc.core.JdbcTemplate;
+ import org.springframework.stereotype.Service;
+@@ -21,12 +20,6 @@
+     private final TransactionTemplate tx;
+     private final ApplicationEventPublisher events;
+     private long cursor;
+-    private static final int WORKERS=4;
+-    private final ThreadPoolExecutor pairing=new ThreadPoolExecutor(WORKERS,WORKERS,0,TimeUnit.MILLISECONDS,
+-            new ArrayBlockingQueue<>(WORKERS),new ThreadPoolExecutor.AbortPolicy());
+-
+-    @jakarta.annotation.PreDestroy
+-    void close() { pairing.shutdown(); }
+ 
+     Matching(QueueIndex queue,JdbcTemplate db,RoomRepository rooms,RoomService service,
+              TransactionTemplate tx,ApplicationEventPublisher events) {
+@@ -152,22 +145,10 @@
+     public void match() {
+         var rows=select("state='QUEUED' AND id>? AND expires_at>UTC_TIMESTAMP(3) ORDER BY id LIMIT 256",cursor);
+         cursor=rows.size()<256?0:rows.get(rows.size()-1).id();
+-        Map<String,Integer> pools=new LinkedHashMap<>();
+-        for(Ticket t:rows) { queue.put(t); pools.merge(t.rule().pool(),1,Integer::sum); }
+-        // 先修复队列，再并行领取互不重叠的票对。调度线程不持有数据库连接，等本轮全部结束才重建索引。
+-        pools.forEach((pool,size)->{
+-            if(size<8) {
+-                pair(pool,64);
+-                return;
+-            }
+-            var tasks=new CompletableFuture<?>[WORKERS];
+-            for(int i=0;i<WORKERS;i++)
+-                tasks[i]=CompletableFuture.runAsync(()->pair(pool,128/WORKERS),pairing);
+-            CompletableFuture.allOf(tasks).join();
+-        });
+-    }
+-    private void pair(String pool,int limit) {
+-        for(int i=0;i<limit;i++) {
++        Set<String> pools=new LinkedHashSet<>();
++        for(Ticket t:rows) { queue.put(t); pools.add(t.rule().pool()); }
++        // 同池突发时减少跨轮等待，仍限制每池领取次数，保留后续池的调度机会。
++        for(String pool:pools) for(int i=0;i<64;i++) {
+             String lease=UUID.randomUUID().toString();
+             var ids=queue.pair(pool,lease,rooms.now().toEpochMilli());
+             if (ids.isEmpty()) break;
+--- a/src/main/java/cn/matharena/messaging/Worker.java
++++ b/src/main/java/cn/matharena/messaging/Worker.java
+@@ -18,9 +18,7 @@
+     Worker(Delivery jobs,JdbcTemplate db,PracticeEvents practices) {
+         this.jobs=jobs; this.db=db; this.practices=practices;
+     }
+-    // 两个错峰任务分别领取一条到期事件，SKIP LOCKED 和租约保护并发。每个任务只等待自己的 confirm。
+     @Scheduled(fixedDelay=400)
+-    @Scheduled(fixedDelay=400,initialDelay=200)
+     void pump() { jobs.dispatch(); }
+ 
+     @Scheduled(fixedDelay=5000)
+--- a/src/test/java/cn/matharena/assessment/PracticeRetryTest.java
++++ /dev/null
+@@ -1,37 +0,0 @@
+-package cn.matharena.assessment;
+-
+-import cn.matharena.shared.Api;
+-import java.sql.SQLException;
+-import java.util.concurrent.atomic.AtomicInteger;
+-import org.junit.jupiter.api.Test;
+-import org.springframework.dao.CannotAcquireLockException;
+-import org.springframework.dao.DataAccessResourceFailureException;
+-import static org.junit.jupiter.api.Assertions.*;
+-
+-class PracticeRetryTest {
+-    @Test void oneRetryAfterDatabaseRollback() {
+-        var calls=new AtomicInteger();
+-        var aborted=new CannotAcquireLockException("rollback",new SQLException("retry","40001",1213));
+-        var receipt=Api.ok("created");
+-        assertSame(receipt,PracticeController.createWithRetry(()->{
+-            if(calls.incrementAndGet()==1)throw aborted;
+-            return receipt;
+-        }));
+-        assertEquals(2,calls.get());
+-        calls.set(0);
+-        assertThrows(CannotAcquireLockException.class,()->PracticeController.createWithRetry(()->{
+-            calls.incrementAndGet();
+-            throw aborted;
+-        }));
+-        assertEquals(2,calls.get());
+-    }
+-
+-    @Test void noRetryIfResultUnknown() {
+-        var calls=new AtomicInteger();
+-        assertThrows(DataAccessResourceFailureException.class,()->PracticeController.createWithRetry(()->{
+-            calls.incrementAndGet();
+-            throw new DataAccessResourceFailureException("lost connection",new SQLException("unknown","08006"));
+-        }));
+-        assertEquals(1,calls.get());
+-    }
+-}
+--- a/src/test/java/cn/matharena/identity/IdentityTest.java
++++ b/src/test/java/cn/matharena/identity/IdentityTest.java
+@@ -15,16 +15,6 @@
+         String refresh = tokens.sign(9, "a", "refresh", clock.instant().plusSeconds(60));
+         assertEquals(9, tokens.read(refresh, "refresh").user());
+         assertThrows(Failure.class, () -> tokens.read(refresh, "access"));
+-    }
+-
+-    @Test void sharedParsersKeepTypesAndUsersSeparate() {
+-        java.util.stream.IntStream.range(1,65).parallel().forEach(id -> {
+-            String type=id%2==0?"access":"refresh";
+-            String token=tokens.sign(id,"sid-"+id,type,clock.instant().plusSeconds(60));
+-            assertEquals(new Tokens.Session(id,"sid-"+id),tokens.read(token,type));
+-            assertThrows(Failure.class,()->tokens.read(token,id%2==0?"refresh":"access"));
+-            assertThrows(Failure.class,()->tokens.read(token,"unknown"));
+-        });
+     }
+ 
+     @Test void expiredAccessCanBeDistinguished() {

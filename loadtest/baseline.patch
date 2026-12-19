@@ -1,0 +1,240 @@
+--- a/src/main/java/cn/matharena/ranking/Boards.java
++++ b/src/main/java/cn/matharena/ranking/Boards.java
+@@ -8,7 +8,6 @@
+ import java.util.*;
+ import org.springframework.beans.factory.annotation.Value;
+ import org.springframework.data.redis.core.*;
+-import org.springframework.data.redis.core.script.DefaultRedisScript;
+ import org.springframework.jdbc.core.JdbcTemplate;
+ import org.springframework.security.core.annotation.AuthenticationPrincipal;
+ import org.springframework.web.bind.annotation.*;
+@@ -27,25 +26,6 @@
+     record Entry(long user,int score) {}
+     record Row(long rank,String nickname,int score) {}
+     record Board(List<Row> items,Row self,String nextCursor,Instant asOf,boolean degraded) {}
+-    // 同一修订的分页和本人排名在一次读取中完成。limit 已限制为 100，避免脚本遍历整榜。
+-    private static final DefaultRedisScript<List> READ_PAGE=new DefaultRedisScript<>("""
+-        local total=redis.call('ZCARD',KEYS[1])
+-        if total==0 then return {} end
+-        local rank=redis.call('ZRANK',KEYS[1],ARGV[3])
+-        local score=rank and redis.call('ZSCORE',KEYS[1],ARGV[3]) or '0'
+-        return {total,rank or -1,score,redis.call('ZRANGE',KEYS[1],ARGV[1],ARGV[2],'WITHSCORES')}
+-        """,List.class);
+-
+-    private Board cached(String key,long user,int cursor,int limit) {
+-        List<?> result=redis.execute(READ_PAGE,List.of(key),""+cursor,""+(cursor+limit-1),member(user));
+-        if(result==null || result.isEmpty())return null;
+-        long total=(Long)result.get(0), rank=(Long)result.get(1);
+-        List<?> pairs=(List<?>)result.get(3);
+-        List<Entry> page=new ArrayList<>(pairs.size()/2);
+-        for(int i=0;i<pairs.size();i+=2)
+-            page.add(new Entry(Long.parseLong((String)pairs.get(i)),-Integer.parseInt((String)pairs.get(i+1))));
+-        return view(page,user,rank<0?null:rank,rank<0?null:-Integer.parseInt((String)result.get(2)),cursor,total,false);
+-    }
+ 
+     public static LocalDate first(LocalDate today,String period) {
+         return switch(period) {
+@@ -102,15 +82,21 @@
+         String key=prefix+type+":"+("ELO".equals(type)?exam:"GLOBAL")+":"+period+":"+start+":"+revision;
+         List<Entry> source=null;
+         try {
+-            Board page=cached(key,user,cursor,limit);
+-            if(page!=null)return Api.ok(page);
+-            source=scores(type,exam,period,start,today);
+-            if(source.isEmpty())return Api.ok(new Board(List.of(),null,null,clock.instant(),false));
+-            publish(key,source);
+-            page=cached(key,user,cursor,limit);
+-            if(page==null)throw new IllegalStateException("expired board");
+-            return Api.ok(page);
+-        } catch(org.springframework.dao.DataAccessException|IllegalStateException|NumberFormatException ex) {
++            var z=redis.opsForZSet();
++            if(!Boolean.TRUE.equals(redis.hasKey(key))) {
++                source=scores(type,exam,period,start,today);
++                if(source.isEmpty())return Api.ok(new Board(List.of(),null,null,clock.instant(),false));
++                publish(key,source);
++            }
++            long total=z.size(key);
++            if(total==0)throw new IllegalStateException("expired board");
++            var page=z.rangeWithScores(key,cursor,cursor+limit-1).stream()
++                    .map(t->new Entry(Long.parseLong(t.getValue()),-t.getScore().intValue())).toList();
++            Long rank=z.rank(key,member(user));
++            Integer score=rank==null?null:-z.score(key,member(user)).intValue();
++            if(!Boolean.TRUE.equals(redis.hasKey(key)))throw new IllegalStateException("expired board");
++            return Api.ok(view(page,user,rank,score,cursor,total,false));
++        } catch(org.springframework.dao.DataAccessException|IllegalStateException|NullPointerException ex) {
+             if(source==null)source=scores(type,exam,period,start,today);
+             Long rank=null;
+             Integer score=null;
+--- a/src/main/java/cn/matharena/messaging/Delivery.java
++++ b/src/main/java/cn/matharena/messaging/Delivery.java
+@@ -24,34 +24,30 @@
+         this.db=db; this.tx=tx; this.settlement=settlement; this.broker=broker; this.codec=codec;
+     }
+     record Event(String id,String type,long attempt,String state,String lease,int sends,int failures,Instant created) {}
+-    private static final org.springframework.jdbc.core.RowMapper<Event> EVENT=(r,i)->new Event(r.getString("event_id"),r.getString("event_type"),
++    private Event lock(String id) {
++        return db.query("SELECT * FROM outbox_event WHERE event_id=? FOR UPDATE",(r,i)->new Event(id,r.getString("event_type"),
+             r.getLong("attempt_id"),r.getString("state"),r.getString("lease"),r.getInt("sends"),r.getInt("failures"),
+-            r.getTimestamp("created_at").toInstant());
+-    private Event lock(String id) {
+-        return db.query("SELECT * FROM outbox_event WHERE event_id=? FOR UPDATE",EVENT,id).stream().findFirst().orElse(null);
++            r.getTimestamp("created_at").toInstant()),id).stream().findFirst().orElse(null);
+     }
+     private Event claim() {
+-        var due=db.query("""
+-            SELECT * FROM outbox_event WHERE state IN ('PENDING','RETRY','SENDING','SENT')
++        var ids=db.queryForList("""
++            SELECT event_id FROM outbox_event WHERE state IN ('PENDING','RETRY','SENDING','SENT')
+             AND next_at<=UTC_TIMESTAMP(3) ORDER BY next_at LIMIT 1 FOR UPDATE SKIP LOCKED
+-            """,EVENT);
+-        if(due.isEmpty())return null;
+-        Event e=due.get(0);
++            """,String.class);
++        if(ids.isEmpty())return null;
++        Event e=lock(ids.get(0));
+         if(e.sends()>=16) {
+             dead(e,"DELIVERY_EXHAUSTED",e.sends());
+             return null;
+         }
+-        String lease=UUID.randomUUID().toString();
+         db.update("""
+-            UPDATE outbox_event SET lease=?,sends=sends+1,state='SENDING',next_at=UTC_TIMESTAMP(3)+INTERVAL 20 SECOND
++            UPDATE outbox_event SET lease=UUID(),sends=sends+1,state='SENDING',next_at=UTC_TIMESTAMP(3)+INTERVAL 20 SECOND
+             WHERE event_id=?
+-            """,lease,e.id());
+-        return new Event(e.id(),e.type(),e.attempt(),"SENDING",lease,e.sends()+1,e.failures(),e.created());
++            """,e.id());
++        return lock(e.id());
+     }
+     public void dispatch() {
+-        // 有积压时继续单条领取，避免每 32 条强制空等。限时只控制新领取，不中断在途确认。
+-        long start=System.nanoTime();
+-        for(int i=0;i<192 && System.nanoTime()-start<TimeUnit.SECONDS.toNanos(3);i++) {
++        for(int i=0;i<32;i++) {
+             Event e=tx.execute(s->claim());
+             if(e==null)return;
+             String failure=null;
+--- a/src/main/java/cn/matharena/matching/Matching.java
++++ b/src/main/java/cn/matharena/matching/Matching.java
+@@ -147,8 +147,7 @@
+         cursor=rows.size()<256?0:rows.get(rows.size()-1).id();
+         Set<String> pools=new LinkedHashSet<>();
+         for(Ticket t:rows) { queue.put(t); pools.add(t.rule().pool()); }
+-        // 同池突发时减少跨轮等待，仍限制每池领取次数，保留后续池的调度机会。
+-        for(String pool:pools) for(int i=0;i<64;i++) {
++        for(String pool:pools) for(int i=0;i<32;i++) {
+             String lease=UUID.randomUUID().toString();
+             var ids=queue.pair(pool,lease,rooms.now().toEpochMilli());
+             if (ids.isEmpty()) break;
+--- a/src/main/java/cn/matharena/duel/RoomViews.java
++++ b/src/main/java/cn/matharena/duel/RoomViews.java
+@@ -23,17 +23,11 @@
+     }
+     // 推送和 HTTP 快照共用同一份字段白名单。锁内只读数据库，题面缓存在事务外补齐。
+     public Map<String,Object> progress(long user,long id) {
+-        var data=progressForUsers(id,Set.of(user)).get(user);
+-        if(data==null)throw Bank.missing();
+-        return data;
+-    }
+-
+-    // 同一次广播只加一次房间锁。只共享公共字段，每个成员分别生成自己的题号和对手摘要。
+-    public Map<Long,Map<String,Object>> progressForUsers(long id,Set<Long> recipients) {
+-        if(recipients.isEmpty())return Map.of();
+         return tx.execute(status->{
+             Room room=rooms.find(id,true);
+             var players=rooms.members(id);
++            var me=players.stream().filter(m->m.user()==user).findFirst().orElseThrow(Bank::missing);
++            var slots=db.queryForList("SELECT slot FROM duel_answer WHERE room_id=? AND user_id=? ORDER BY slot",Integer.class,id,user);
+             var view=new LinkedHashMap<String,Object>();
+             view.put("attemptId",Long.toString(id));
+             view.put("mode",room.mode());
+@@ -44,19 +38,11 @@
+             view.put("exam",room.rule().exam());
+             if (room.start()!=null) view.put("startsAt",room.start());
+             view.put("deadlineAt",room.due());
+-            Map<Long,Map<String,Object>> result=new LinkedHashMap<>();
+-            for(var me:players) {
+-                if(!recipients.contains(me.user()))continue;
+-                var slots=db.queryForList("SELECT slot FROM duel_answer WHERE room_id=? AND user_id=? ORDER BY slot",
+-                        Integer.class,id,me.user());
+-                var personal=new LinkedHashMap<>(view);
+-                personal.put("me",Map.of("ready",me.ready(),"acceptedSlots",slots,"finished",me.finish()!=null));
+-                for(var other:players) if(other.user()!=me.user())
+-                    personal.put("opponent",Map.of("nickname",other.name(),"answered",other.answered(),
+-                            "ready",other.ready(),"finished",other.finish()!=null));
+-                result.put(me.user(),personal);
+-            }
+-            return result;
++            view.put("me",Map.of("ready",me.ready(),"acceptedSlots",slots,"finished",me.finish()!=null));
++            for(var other:players) if(other.user()!=user)
++                view.put("opponent",Map.of("nickname",other.name(),"answered",other.answered(),
++                        "ready",other.ready(),"finished",other.finish()!=null));
++            return view;
+         });
+     }
+     public Object snapshot(long user,long id) {
+--- a/src/main/java/cn/matharena/realtime/SocketHub.java
++++ b/src/main/java/cn/matharena/realtime/SocketHub.java
+@@ -59,15 +59,14 @@
+     @TransactionalEventListener
+     public void changed(Changed event) {
+         submit(()->{
+-            var recipients=new HashSet<>(views.users(event.room()));
+-            recipients.removeIf(user->!links.containsKey(user));
+-            views.progressForUsers(event.room(),recipients).forEach((user,data)->{
++            for(long user:views.users(event.room())) {
+                 Link link=links.get(user);
+                 if (link!=null) {
++                    var data=views.progress(user,event.room());
+                     String state=data.get("state").toString();
+                     send(link.channel(),Set.of("FINISHED","CANCELLED").contains(state)?state:event.type(),null,data);
+                 }
+-            });
++            }
+         });
+     }
+     @TransactionalEventListener
+--- a/src/test/java/cn/matharena/duel/ProgressIsolationTest.java
++++ /dev/null
+@@ -1,41 +0,0 @@
+-package cn.matharena.duel;
+-
+-import cn.matharena.shared.Api;
+-import java.time.Instant;
+-import java.util.*;
+-import org.junit.jupiter.api.Test;
+-import org.springframework.jdbc.core.JdbcTemplate;
+-import org.springframework.transaction.support.TransactionCallback;
+-import org.springframework.transaction.support.TransactionTemplate;
+-import static cn.matharena.duel.Duel.*;
+-import static org.junit.jupiter.api.Assertions.*;
+-import static org.mockito.Mockito.*;
+-
+-class ProgressIsolationTest {
+-    @Test void oneLockSeparateViewsAndNoSpectator() {
+-        var db=mock(JdbcTemplate.class);
+-        var rooms=mock(RoomRepository.class);
+-        var tx=mock(TransactionTemplate.class);
+-        when(tx.execute(any())).thenAnswer(invocation ->
+-                ((TransactionCallback<?>)invocation.getArgument(0)).doInTransaction(null));
+-        var views=new RoomViews(rooms,db,tx,null,null);
+-        var now=Instant.EPOCH;
+-        when(rooms.now()).thenReturn(now);
+-        when(rooms.find(10,true)).thenReturn(new Room(10,"RANKED","RUNNING",
+-                new Rule("MATH_1",2027,null,5),600,7,now,now.plusSeconds(600)));
+-        when(rooms.members(10)).thenReturn(List.of(
+-                new Player(1,"甲",true,null,2,2,now),new Player(2,"乙",true,null,1,0,now)));
+-        String sql="SELECT slot FROM duel_answer WHERE room_id=? AND user_id=? ORDER BY slot";
+-        when(db.queryForList(sql,Integer.class,10L,1L)).thenReturn(List.of(2,3));
+-        when(db.queryForList(sql,Integer.class,10L,2L)).thenReturn(List.of(1));
+-
+-        var result=views.progressForUsers(10,Set.of(1L,2L,3L));
+-        verify(rooms,times(1)).find(10,true);
+-        assertEquals(Set.of(1L,2L),result.keySet());
+-        assertEquals(List.of(2,3),((Map<?,?>)result.get(1L).get("me")).get("acceptedSlots"));
+-        assertEquals(List.of(1),((Map<?,?>)result.get(2L).get("me")).get("acceptedSlots"));
+-        assertEquals(Map.of("nickname","乙","answered",1,"ready",true,"finished",false),result.get(1L).get("opponent"));
+-        assertEquals(Map.of("nickname","甲","answered",2,"ready",true,"finished",false),result.get(2L).get("opponent"));
+-        assertThrows(Api.Failure.class,()->views.progress(3,10));
+-    }
+-}

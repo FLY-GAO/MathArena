@@ -1,0 +1,131 @@
+name: matharena
+services:
+  init:
+    image: nginx:1.28-alpine
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        umask 077
+        secret() {
+          if [ ! -s "$$1" ]; then
+            head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$$1.tmp"
+            test "$$(wc -c < "$$1.tmp")" -eq 64
+            mv "$$1.tmp" "$$1"
+          fi
+        }
+        secret /rootdb/password
+        secret /db/password
+        secret /cache/password
+        secret /mq/password
+        secret /app/ma.signing-key
+        for pair in db:spring.datasource.password cache:spring.data.redis.password mq:spring.rabbitmq.password; do
+          cp "/$${pair%:*}/password" "/app/$${pair#*:}"
+        done
+        chown -R 10001:10001 /app
+        chmod 444 /db/password /cache/password /mq/password /rootdb/password
+    volumes:
+      - root-secret:/rootdb
+      - db-secret:/db
+      - redis-secret:/cache
+      - mq-secret:/mq
+      - app-secret:/app
+  mysql:
+    image: mysql:8.4
+    depends_on:
+      init: {condition: service_completed_successfully}
+    environment:
+      MYSQL_ROOT_PASSWORD_FILE: /run/rootdb/password
+      MYSQL_USER: matharena
+      MYSQL_DATABASE: ${MA_DATABASE:-matharena}
+      MYSQL_PASSWORD_FILE: /run/db/password
+    command: ["--character-set-server=utf8mb4","--collation-server=utf8mb4_0900_ai_ci","--default-time-zone=+00:00"]
+    volumes:
+      - mysql-data:/var/lib/mysql
+      - root-secret:/run/rootdb:ro
+      - db-secret:/run/db:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 --silent"]
+      interval: 4s
+      timeout: 4s
+      retries: 30
+  redis:
+    image: redis:7.4-alpine
+    depends_on:
+      init: {condition: service_completed_successfully}
+    entrypoint: ["/bin/sh","-ec"]
+    command:
+      - |
+        echo "requirepass $$(cat /run/cache/password)" > /tmp/redis.conf
+        chown redis:redis /tmp/redis.conf
+        chmod 600 /tmp/redis.conf
+        exec docker-entrypoint.sh redis-server /tmp/redis.conf --maxmemory-policy noeviction
+    volumes:
+      - redis-data:/data
+      - redis-secret:/run/cache:ro
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=$$(cat /run/cache/password) redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  rabbit:
+    hostname: rabbit
+    image: rabbitmq:4.1-management
+    depends_on:
+      init: {condition: service_completed_successfully}
+    entrypoint: ["/bin/sh","-ec"]
+    command:
+      - |
+        export RABBITMQ_DEFAULT_PASS="$$(cat /run/mq/password)"
+        exec docker-entrypoint.sh rabbitmq-server
+    environment:
+      RABBITMQ_DEFAULT_USER: matharena
+      RABBITMQ_DEFAULT_VHOST: ${MA_VHOST:-/matharena}
+    volumes:
+      - rabbit-data:/var/lib/rabbitmq
+      - mq-secret:/run/mq:ro
+    healthcheck:
+      test: ["CMD","rabbitmq-diagnostics","-q","ping"]
+      interval: 6s
+      timeout: 5s
+      retries: 25
+  app:
+    build: ./backend
+    restart: "on-failure:3"
+    depends_on:
+      mysql: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      rabbit: {condition: service_healthy}
+    volumes:
+      - app-secret:/run/ma:ro
+    environment:
+      MA_PORT: ${MA_PORT:-18088}
+      MA_DATABASE: ${MA_DATABASE:-matharena}
+      MA_VHOST: ${MA_VHOST:-/matharena}
+      MA_ACCESS_SECONDS: ${MA_ACCESS_SECONDS:-900}
+      MA_DUEL_SECONDS: ${MA_DUEL_SECONDS:-600}
+      MA_COOKIE_NAME: ${MA_COOKIE_NAME:-ma_refresh}
+      MA_COOKIE_SECURE: ${MA_COOKIE_SECURE:-false}
+    healthcheck:
+      test: ["CMD-SHELL","wget -qO- http://127.0.0.1:8080/health/ready | grep -q READY"]
+      interval: 5s
+      timeout: 4s
+      retries: 30
+  web:
+    build: ./web
+    depends_on:
+      app: {condition: service_healthy}
+    ports:
+      - "127.0.0.1:${MA_PORT:-18088}:80"
+    healthcheck:
+      test: ["CMD-SHELL","wget -qO- http://127.0.0.1/health/ready | grep -q READY"]
+      interval: 5s
+      retries: 10
+volumes:
+  root-secret:
+  db-secret:
+  redis-secret:
+  mq-secret:
+  app-secret:
+  mysql-data:
+  redis-data:
+  rabbit-data:

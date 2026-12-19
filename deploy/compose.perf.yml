@@ -1,0 +1,18 @@
+services:
+  app:
+    # 压测期间保留退出现场，避免自动重启掩盖失败。
+    restart: "no"
+    build:
+      context: ${MA_PERF_SOURCE:-./backend}
+      dockerfile: ../loadtest/Dockerfile
+      additional_contexts:
+        probe: ${MA_PERF_PROBE:-./loadtest/probe}
+    environment:
+      SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE: ${MA_PERF_POOL:-12}
+      MA_DEEP: ${MA_DEEP:-false}
+      JAVA_TOOL_OPTIONS: "-Xms384m -Xmx768m -XX:ActiveProcessorCount=8"
+  web:
+    ports: !reset []
+networks:
+  default:
+    internal: true

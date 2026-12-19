@@ -1,0 +1,27 @@
+{
+  "name": "matharena-web",
+  "private": true,
+  "version": "0.2.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "npm run typecheck && vite build",
+    "typecheck": "vue-tsc --noEmit",
+    "test": "node --experimental-strip-types --test tests/*.test.ts"
+  },
+  "dependencies": {
+    "@lucide/vue": "1.92.0",
+    "echarts": "6.0.0",
+    "katex": "0.16.28",
+    "pinia": "3.0.4",
+    "vue": "3.5.39",
+    "vue-router": "4.6.4"
+  },
+  "devDependencies": {
+    "@types/katex": "0.16.7",
+    "@vitejs/plugin-vue": "6.0.3",
+    "typescript": "5.9.3",
+    "vite": "7.3.1",
+    "vue-tsc": "3.2.4"
+  }
+}

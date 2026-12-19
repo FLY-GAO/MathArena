@@ -1,0 +1,27 @@
+.arena .live,.arena .matchbar strong { display:flex; align-items:center; gap:8px; color:#087556 }
+.arena .columns p,.arena .standby p,.arena .scoreline+p { color:var(--muted); margin:16px 0; line-height:1.8 }
+.arena .options { width:100% }
+.arena .config,.arena .scoreline { display:grid; grid-template-columns:2fr 1fr; gap:16px; margin:20px 0 }
+.arena .config label,.arena .columns form label { min-width:0; display:grid; gap:8px; font-size:14px; color:var(--muted) }
+.arena .columns form .primary { width:100%; margin-top:20px }
+.arena .columns .inline { gap:24px }
+.arena .columns .muted { margin-bottom:0; font-size:14px }
+.arena .standby { text-align:center; padding:60px 16px; display:grid; justify-items:center; gap:14px }
+.arena .standby code { font-size:clamp(17px,4vw,26px); color:var(--blue); user-select:all }
+.arena .matchbar strong { color:var(--blue); font-size:23px; font-variant-numeric:tabular-nums }
+.arena .sheet .sent { background:#d5e6ff; color:#1443ae }
+.arena .scoreline { grid-template-columns:1fr 1fr }
+.arena .scoreline>div { padding:18px; background:var(--paper); border-radius:10px; font-size:15px; color:var(--muted) }
+.arena .scoreline strong { display:block; font-size:22px; color:#13234a; margin:8px 0 }
+.arena .list h2 { margin:20px 0 }
+.arena .card,.arena .peer { overflow-wrap:anywhere }
+.arena .peer { min-width:0 }
+.arena [role=status] { color:#92400e }
+.arena .matchbar { flex-wrap:wrap }
+@media(max-width:600px){
+ .arena .scoreline { grid-template-columns:1fr; gap:8px }
+ .arena .live { font-size:13px }
+ .arena .columns .inline { gap:14px }
+ .arena .config { gap:9px }
+ .arena .matchbar { font-size:14px }
+}

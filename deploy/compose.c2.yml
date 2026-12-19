@@ -1,0 +1,11 @@
+services:
+  app:
+    environment:
+      MA_C2_MODE: ${MA_C2_MODE:?C2 mode required}
+      MA_C2_CONSUMERS: ${MA_C2_CONSUMERS:?C2 consumer count required}
+networks:
+  default:
+    internal: true
+    ipam:
+      config:
+        - subnet: ${MA_C2_SUBNET:?isolated subnet required}
